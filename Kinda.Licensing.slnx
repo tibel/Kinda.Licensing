@@ -8,6 +8,7 @@
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/Kinda.Licensing.Tests/Kinda.Licensing.Tests.csproj" />
+    <Project Path="tests/Kinda.Licensing.AotSmoke/Kinda.Licensing.AotSmoke.csproj" />
   </Folder>
   <Project Path="src/Kinda.Licensing/Kinda.Licensing.csproj" />
 </Solution>

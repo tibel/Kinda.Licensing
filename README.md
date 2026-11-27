@@ -7,6 +7,13 @@ applies validation rules, such as expiration or an application-specific core lim
 The library and demos target **.NET 10**. The library is marked AOT-compatible and enables
 the .NET trimming and Native AOT analyzers. The test suite uses TUnit.
 
+## Quick Start
+
+```csharp
+var license = License.Parse(xmlString);
+string xml = license.ToXmlString();
+```
+
 ## Build and test
 
 Install the .NET 10 SDK or later, then run:
@@ -17,6 +24,13 @@ dotnet test Kinda.Licensing.slnx -c Release
 ```
 
 `global.json` selects Microsoft.Testing.Platform for `dotnet test`; it does not pin the SDK.
+To smoke-test the source-generated HTTP revocation JSON path under Native AOT, publish and run:
+
+```powershell
+dotnet publish .\tests\Kinda.Licensing.AotSmoke\Kinda.Licensing.AotSmoke.csproj `
+  -c Release -r win-x64 -p:PublishAot=true --self-contained true
+.\tests\Kinda.Licensing.AotSmoke\bin\Release\net10.0\win-x64\publish\Kinda.Licensing.AotSmoke.exe
+```
 
 ## Demo
 
@@ -112,8 +126,13 @@ the pool as `--metadata FloatingLicensePool=<pool-id>`.
 - `LicenseOfflineLeaseRule` enforces a seven-day maximum lease by default. `LicenseRevocationRule`
   rejects IDs in a host-provided revocation snapshot; hosts must authenticate and refresh that
   snapshot when clients reconnect. Offline revocation cannot be immediate.
-- For an optional online clock check, add `new HttpLicenseSystemClockRule(httpClient, endpoint)`
-  to the validation rules (or pass a pre-fetched timestamp to `LicenseSystemClockRule`). HTTP/network
+- For HTTP revocation and online-clock rules, use the endpoint-only constructors for a shared client
+  with automatic redirects disabled: `new HttpLicenseRevocationRule(endpoint)` and
+  `new HttpLicenseSystemClockRule(endpoint)`. If injecting your own `HttpClient`, configure its
+  handler with automatic redirects disabled (for example, `LicenseHttpClient.Create()`). Revocation
+  responses are limited to one MiB by default; pass `maximumResponseBytes` to
+  `HttpLicenseRevocationRule` to change the limit. For an optional online clock check, add the rule to
+  the validation rules (or pass a pre-fetched timestamp to `LicenseSystemClockRule`). HTTP/network
   errors are collected in `AggregateException` during validation; callers decide whether to deny
   validation or fall back to local time. This can deter casual clock changes, but is not a trusted
   clock against a user controlling the client.
@@ -124,6 +143,17 @@ the pool as `--metadata FloatingLicensePool=<pool-id>`.
   expiration is therefore a policy for an uncompromised verifier and clock, not a guarantee against
   a determined user with local control. Enforce valuable operations on a trusted server when
   resistance to local tampering is required.
+
+## Optional validation rules
+
+Both rules implement `ILicenseValidationRule` and can be added to the rules passed to
+`LicenseValidator.ValidateAsync`:
+
+- `HttpLicenseRevocationRule` fetches a JSON array of revoked license IDs from a trusted HTTPS
+  endpoint and rejects matching licenses. It uses source-generated `System.Text.Json` types for
+  AOT compatibility.
+- `LicenseTypeRule` accepts only the configured `LicenseCriteria.Type` values, using ordinal
+  comparison by default.
 
 ## License
 

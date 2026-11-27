@@ -6,6 +6,10 @@ using System.Threading.Tasks;
 namespace Kinda.Licensing;
 
 /// <summary>Rejects validation when the local system clock differs from the UTC time reported by a trusted HTTPS endpoint.</summary>
+/// <remarks>
+/// The endpoint-only constructor uses a shared client with automatic redirects disabled. If injecting an
+/// <see cref="HttpClient"/>, use <see cref="LicenseHttpClient.Create"/> or configure its handler with automatic redirects disabled.
+/// </remarks>
 public sealed class HttpLicenseSystemClockRule : ILicenseValidationRule
 {
     private static readonly TimeSpan DefaultMaximumClockSkew = TimeSpan.FromMinutes(5);
@@ -14,6 +18,24 @@ public sealed class HttpLicenseSystemClockRule : ILicenseValidationRule
     private readonly Uri _endpoint;
     private readonly TimeSpan _maximumClockSkew;
     private readonly TimeProvider _timeProvider;
+
+    /// <summary>Initializes a rule using a shared HTTP client and five minutes of allowed clock skew.</summary>
+    /// <param name="endpoint">The trusted absolute HTTPS endpoint to query.</param>
+    /// <param name="maximumClockSkew">The maximum allowed difference; defaults to five minutes.</param>
+    /// <param name="timeProvider">The time provider used to read the local UTC clock; defaults to the system provider.</param>
+    /// <exception cref="ArgumentException"><paramref name="endpoint"/> is not an absolute HTTPS URI.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="maximumClockSkew"/> is negative.</exception>
+    public HttpLicenseSystemClockRule(
+        Uri endpoint,
+        TimeSpan? maximumClockSkew = null,
+        TimeProvider? timeProvider = null)
+        : this(
+            LicenseHttpClient.SharedClient,
+            endpoint,
+            maximumClockSkew ?? DefaultMaximumClockSkew,
+            timeProvider ?? TimeProvider.System)
+    {
+    }
 
     /// <summary>Initializes a rule with five minutes of allowed clock skew.</summary>
     /// <param name="httpClient">The caller-owned HTTP client.</param>
@@ -63,10 +85,8 @@ public sealed class HttpLicenseSystemClockRule : ILicenseValidationRule
         TimeProvider timeProvider)
     {
         ArgumentNullException.ThrowIfNull(httpClient);
-        ArgumentNullException.ThrowIfNull(endpoint);
         ArgumentNullException.ThrowIfNull(timeProvider);
-        if (!endpoint.IsAbsoluteUri || endpoint.Scheme != Uri.UriSchemeHttps)
-            throw new ArgumentException("The time endpoint must be an absolute HTTPS URI.", nameof(endpoint));
+        HttpEndpointGuard.ValidateHttpsEndpoint(endpoint, nameof(endpoint));
         if (maximumClockSkew < TimeSpan.Zero)
             throw new ArgumentOutOfRangeException(nameof(maximumClockSkew));
 
@@ -83,7 +103,7 @@ public sealed class HttpLicenseSystemClockRule : ILicenseValidationRule
     /// <exception cref="ArgumentNullException"><paramref name="licenseCriteria"/> is <see langword="null"/>.</exception>
     /// <exception cref="LicenseViolationException">The local system clock differs from the trusted online time by more than the allowed skew.</exception>
     /// <exception cref="HttpRequestException">The request fails or the endpoint returns a non-success status.</exception>
-    /// <exception cref="InvalidOperationException">The response is redirected to another authority or has no <c>Date</c> header.</exception>
+    /// <exception cref="InvalidOperationException">The endpoint redirects, the response is from another authority, or it has no <c>Date</c> header.</exception>
     /// <exception cref="OperationCanceledException">The request is canceled or times out.</exception>
     public async ValueTask ValidateAsync(LicenseCriteria licenseCriteria, CancellationToken cancellationToken = default)
     {
@@ -103,14 +123,8 @@ public sealed class HttpLicenseSystemClockRule : ILicenseValidationRule
             request,
             HttpCompletionOption.ResponseHeadersRead,
             cancellationToken).ConfigureAwait(false);
+        HttpEndpointGuard.EnsureSameHttpsAuthority(response, _endpoint);
         response.EnsureSuccessStatusCode();
-
-        var responseUri = response.RequestMessage?.RequestUri
-            ?? throw new InvalidOperationException("The HTTP response has no request URI.");
-        if (responseUri.Scheme != Uri.UriSchemeHttps ||
-            !string.Equals(responseUri.IdnHost, _endpoint.IdnHost, StringComparison.OrdinalIgnoreCase) ||
-            responseUri.Port != _endpoint.Port)
-            throw new InvalidOperationException("The time endpoint redirected to another authority.");
 
         var date = response.Headers.Date
             ?? throw new InvalidOperationException("The HTTP response has no Date header.");

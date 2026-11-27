@@ -1,6 +1,7 @@
 using System.IO;
 using System.Net;
 using System.Net.Http;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Security.Cryptography.Xml;
 using System.Text;
@@ -204,6 +205,13 @@ public class LicenseTests
         var redirectRule = new HttpLicenseSystemClockRule(redirectClient, new Uri("https://time.example"));
         await Assert.That(async () => await redirectRule.ValidateAsync(criteria))
             .ThrowsExactly<InvalidOperationException>();
+
+        using var redirectResponseClient = new HttpClient(new RedirectResponseHandler());
+        var redirectResponseRule = new HttpLicenseSystemClockRule(
+            redirectResponseClient,
+            new Uri("https://time.example"));
+        await Assert.That(async () => await redirectResponseRule.ValidateAsync(criteria))
+            .ThrowsExactly<InvalidOperationException>();
     }
 
     [Test]
@@ -214,6 +222,70 @@ public class LicenseTests
         await Assert.That(() => new HttpLicenseSystemClockRule(
             httpClient, new Uri("http://time.example")))
             .ThrowsExactly<ArgumentException>();
+    }
+
+    [Test]
+    public async Task LicenseHttpClientDoesNotFollowRedirects()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var cancellationSource = new CancellationTokenSource();
+        var requestCount = 0;
+
+        var serverTask = Task.Run(async () =>
+        {
+            try
+            {
+                for (var requestNumber = 0; requestNumber < 2; requestNumber++)
+                {
+                    using var tcpClient = await listener.AcceptTcpClientAsync(cancellationSource.Token);
+                    var stream = tcpClient.GetStream();
+                    using var reader = new StreamReader(
+                        stream,
+                        Encoding.ASCII,
+                        detectEncodingFromByteOrderMarks: false,
+                        bufferSize: 1024,
+                        leaveOpen: true);
+                    string? line;
+                    do
+                    {
+                        line = await reader.ReadLineAsync(cancellationSource.Token);
+                    } while (!string.IsNullOrEmpty(line));
+
+                    Interlocked.Increment(ref requestCount);
+                    var location = requestNumber == 0
+                        ? $"Location: http://localhost:{port}/redirected\r\n"
+                        : string.Empty;
+                    var status = requestNumber == 0 ? "302 Found" : "200 OK";
+                    var response = Encoding.ASCII.GetBytes(
+                        $"HTTP/1.1 {status}\r\n{location}Content-Length: 0\r\nConnection: close\r\n\r\n");
+                    await stream.WriteAsync(response, cancellationSource.Token);
+                }
+            }
+            catch (OperationCanceledException) when (cancellationSource.IsCancellationRequested)
+            {
+            }
+            catch (SocketException) when (cancellationSource.IsCancellationRequested)
+            {
+            }
+        });
+
+        try
+        {
+            using var httpClient = LicenseHttpClient.Create();
+            using var response = await httpClient.GetAsync(
+                $"http://127.0.0.1:{port}/start",
+                cancellationSource.Token);
+            await Assert.That(response.StatusCode).IsEqualTo(HttpStatusCode.Redirect);
+            await Assert.That(requestCount).IsEqualTo(1);
+        }
+        finally
+        {
+            cancellationSource.Cancel();
+            listener.Stop();
+            await serverTask;
+        }
     }
 
     [Test]
@@ -601,6 +673,94 @@ public class LicenseTests
             .Throws<OperationCanceledException>();
     }
 
+    [Test]
+    public async Task LicenseParseAndToXmlStringRoundTripsSignedXmlAndEnforcesLimits()
+    {
+        using var privateKey = RSA.Create();
+        using var publicKey = CreatePublicKey(privateKey);
+        var license = new LicenseGenerator().Generate(
+            privateKey,
+            CreateCriteria(DateTimeOffset.UtcNow.AddDays(1)));
+
+        var xml = license.ToXmlString();
+        var parsed = License.Parse(xml);
+        var criteria = await new LicenseValidator().ValidateAsync(parsed, publicKey, []);
+
+        await Assert.That(criteria.Id).IsEqualTo(
+            new LicenseCriteriaSerializer().Deserialize(license.Document).Id);
+
+        await Assert.That(() => License.Parse("<License/>", 5)).ThrowsExactly<XmlException>();
+        await Assert.That(() => License.Parse("<!DOCTYPE License [<!ENTITY x \"value\">]><License>&x;</License>"))
+            .ThrowsExactly<XmlException>();
+    }
+
+    [Test]
+    public async Task HttpLicenseRevocationRuleChecksRemoteRevocationList()
+    {
+        var revokedId = Guid.NewGuid();
+        var activeId = Guid.NewGuid();
+        var json = $"[\"{revokedId:D}\"]";
+        using var client = new HttpClient(new JsonHandler(json));
+        var rule = new HttpLicenseRevocationRule(client, new Uri("https://revocation.example/list.json"));
+
+        await rule.ValidateAsync(new LicenseCriteria { Id = activeId });
+
+        await Assert.That(async () => await rule.ValidateAsync(new LicenseCriteria { Id = revokedId }))
+            .ThrowsExactly<LicenseViolationException>();
+
+        using var oversizedClient = new HttpClient(new HttpContentHandler(new OversizedJsonContent()));
+        var oversizedRule = new HttpLicenseRevocationRule(
+            oversizedClient,
+            new Uri("https://revocation.example/list.json"));
+        await Assert.That(async () => await oversizedRule.ValidateAsync(new LicenseCriteria { Id = activeId }))
+            .Throws<HttpRequestException>();
+
+        using var smallerLimitClient = new HttpClient(new JsonHandler("[]"));
+        var smallerLimitRule = new HttpLicenseRevocationRule(
+            smallerLimitClient,
+            new Uri("https://revocation.example/list.json"),
+            maximumResponseBytes: 1);
+        await Assert.That(async () => await smallerLimitRule.ValidateAsync(new LicenseCriteria { Id = activeId }))
+            .Throws<HttpRequestException>();
+
+        await Assert.That(() => new HttpLicenseRevocationRule(
+            client,
+            new Uri("https://revocation.example/list.json"),
+            maximumResponseBytes: 0))
+            .ThrowsExactly<ArgumentOutOfRangeException>();
+
+        await Assert.That(() => new HttpLicenseRevocationRule(
+            client, new Uri("http://revocation.example/list.json")))
+            .ThrowsExactly<ArgumentException>();
+
+        using var redirectClient = new HttpClient(new JsonHandler(json, new Uri("https://other.example/list.json")));
+        var redirectRule = new HttpLicenseRevocationRule(redirectClient, new Uri("https://revocation.example/list.json"));
+        await Assert.That(async () => await redirectRule.ValidateAsync(new LicenseCriteria { Id = activeId }))
+            .ThrowsExactly<InvalidOperationException>();
+
+        using var redirectResponseClient = new HttpClient(new RedirectResponseHandler());
+        var redirectResponseRule = new HttpLicenseRevocationRule(
+            redirectResponseClient,
+            new Uri("https://revocation.example/list.json"));
+        await Assert.That(async () => await redirectResponseRule.ValidateAsync(new LicenseCriteria { Id = activeId }))
+            .ThrowsExactly<InvalidOperationException>();
+    }
+
+    [Test]
+    public async Task LicenseTypeRuleAllowsMatchingTypesAndRejectsOthers()
+    {
+        var rule = new LicenseTypeRule(["Subscription", "Enterprise"]);
+        await rule.ValidateAsync(new LicenseCriteria { Type = "Subscription" });
+
+        await Assert.That(async () => await rule.ValidateAsync(new LicenseCriteria { Type = "Trial" }))
+            .ThrowsExactly<LicenseViolationException>();
+
+        var caseInsensitiveRule = new LicenseTypeRule(["pro"], StringComparer.OrdinalIgnoreCase);
+        await caseInsensitiveRule.ValidateAsync(new LicenseCriteria { Type = "PRO" });
+
+        await Assert.That(() => new LicenseTypeRule([])).ThrowsExactly<ArgumentException>();
+    }
+
     private static LicenseCriteria CreateCriteria(DateTimeOffset expiration) => new()
     {
         Id = Guid.NewGuid(),
@@ -716,5 +876,66 @@ public class LicenseTests
     private sealed class FixedTimeProvider(DateTimeOffset utcNow) : TimeProvider
     {
         public override DateTimeOffset GetUtcNow() => utcNow;
+    }
+
+    private sealed class JsonHandler(string json, Uri? responseUri = null) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken)
+        {
+            if (responseUri is not null)
+                request.RequestUri = responseUri;
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                RequestMessage = request,
+                Content = new StringContent(json, Encoding.UTF8, "application/json")
+            });
+        }
+    }
+
+    private sealed class HttpContentHandler(HttpContent content) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                RequestMessage = request,
+                Content = content
+            });
+    }
+
+    private sealed class OversizedJsonContent : HttpContent
+    {
+        private readonly byte[] _content = Encoding.UTF8.GetBytes(new string(' ', 1_048_577));
+
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 0;
+            return false;
+        }
+
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) =>
+            stream.WriteAsync(_content, 0, _content.Length);
+
+        protected override Task SerializeToStreamAsync(
+            Stream stream,
+            TransportContext? context,
+            CancellationToken cancellationToken) =>
+            stream.WriteAsync(_content, 0, _content.Length, cancellationToken);
+    }
+
+    private sealed class RedirectResponseHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.Redirect)
+            {
+                RequestMessage = request,
+                Headers = { Location = new Uri("https://other.example/redirected") }
+            });
     }
 }

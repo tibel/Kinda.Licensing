@@ -220,6 +220,38 @@ public sealed class License
         await SaveAsync(stream, cancellationToken).ConfigureAwait(false);
     }
 
+    /// <summary>Parses a license from an XML string with a one-million-character document limit.</summary>
+    /// <param name="xml">The license XML string.</param>
+    /// <returns>The parsed license.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="xml"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentException"><paramref name="xml"/> is empty or whitespace.</exception>
+    /// <exception cref="XmlException">The XML is invalid, contains a DTD, or exceeds the document size limit.</exception>
+    public static License Parse(string xml) => Parse(xml, DefaultMaximumCharactersInDocument);
+
+    /// <summary>Parses a license from an XML string with a caller-specified character limit.</summary>
+    /// <param name="xml">The license XML string.</param>
+    /// <param name="maxCharactersInDocument">The maximum number of XML characters to read; must be positive.</param>
+    /// <returns>The parsed license.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="xml"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentException"><paramref name="xml"/> is empty or whitespace.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="maxCharactersInDocument"/> is not positive.</exception>
+    /// <exception cref="XmlException">The XML is invalid, contains a DTD, or exceeds the document size limit.</exception>
+    public static License Parse(string xml, long maxCharactersInDocument)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(xml);
+        if (maxCharactersInDocument <= 0)
+            throw new ArgumentOutOfRangeException(nameof(maxCharactersInDocument));
+
+        using var stringReader = new StringReader(xml);
+        var settings = CreateXmlReaderSettings(maxCharactersInDocument, async: false);
+        using var reader = XmlReader.Create(stringReader, settings);
+        return new License(XDocument.Load(reader, LoadOptions.PreserveWhitespace));
+    }
+
+    /// <summary>Returns the license XML string without formatting so the XMLDSIG signature is preserved.</summary>
+    /// <returns>The unformatted XML representation of the license.</returns>
+    public string ToXmlString() => Document.ToString(SaveOptions.DisableFormatting);
+
     private static XmlReaderSettings CreateXmlReaderSettings(long maxCharactersInDocument, bool async) => new()
     {
         Async = async,
