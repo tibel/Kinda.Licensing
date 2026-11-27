@@ -2,12 +2,13 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Security.Cryptography;
+using System.Threading.Tasks;
 
 namespace Kinda.Licensing.Demo.ClientApp;
 
 public class Program
 {
-    public static int Main(string[] args)
+    public static async Task<int> Main(string[] args)
     {
         if (args.Length != 1)
         {
@@ -18,16 +19,15 @@ public class Program
         try
         {
             using var publicKey = RSA.Create();
-            publicKey.ImportFromPem(File.ReadAllText(Path.Combine(args[0], "public-key.pem")));
-            using var licenseStream = File.OpenRead(Path.Combine(args[0], "license.xml"));
-            var license = License.Load(licenseStream);
+            publicKey.ImportFromPem(await File.ReadAllTextAsync(Path.Combine(args[0], "public-key.pem")));
+            var license = await License.LoadAsync(Path.Combine(args[0], "license.xml"));
             var rules = new List<ILicenseValidationRule>
             {
                 new LicenseOfflineLeaseRule(),
                 new ValidNumberOfCoresLicenseRule()
             };
 
-            new LicenseValidator().Validate(license, publicKey, rules);
+            await new LicenseValidator().ValidateAsync(license, publicKey, rules);
             Console.WriteLine("No license violations");
             return 0;
         }

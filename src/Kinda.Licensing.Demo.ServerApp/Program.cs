@@ -2,13 +2,13 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Security.Cryptography;
-using System.Xml.Linq;
+using System.Threading.Tasks;
 
 namespace Kinda.Licensing.Demo.ServerApp;
 
 public class Program
 {
-    public static int Main(string[] args)
+    public static async Task<int> Main(string[] args)
     {
         if (args.Length != 1)
         {
@@ -40,10 +40,10 @@ public class Program
         };
         var license = new LicenseGenerator().Generate(privateKey, criteria);
 
-        File.WriteAllText(publicKeyPath, publicKey);
+        await File.WriteAllTextAsync(publicKeyPath, publicKey);
 
-        using (var stream = new FileStream(licensePath, FileMode.CreateNew, FileAccess.Write))
-            license.Document.Save(stream, SaveOptions.DisableFormatting);
+        await using (var stream = new FileStream(licensePath, FileMode.CreateNew, FileAccess.Write, FileShare.None, bufferSize: 4096, useAsync: true))
+            await license.SaveAsync(stream);
 
         Console.WriteLine("Public key: " + publicKeyPath);
         Console.WriteLine("License: " + licensePath);

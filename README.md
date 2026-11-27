@@ -82,10 +82,11 @@ Validate every returned lease with the current trusted keys and revocation snaps
 ```csharp
 var lease = await service.AcquireAsync(poolId, deviceId, cancellationToken);
 var leaseValidator = new FloatingLicenseLeaseValidator();
-var criteria = leaseValidator.Validate(lease, trustedPublicKeys, poolId, deviceId, currentRevokedLeaseIds);
+var criteria = await leaseValidator.ValidateAsync(
+    lease, trustedPublicKeys, poolId, deviceId, currentRevokedLeaseIds, cancellationToken);
 var renewedLease = await service.RenewAsync(poolId, criteria.Id, deviceId, cancellationToken);
-var renewedCriteria = leaseValidator.Validate(
-    renewedLease, trustedPublicKeys, poolId, deviceId, currentRevokedLeaseIds);
+var renewedCriteria = await leaseValidator.ValidateAsync(
+    renewedLease, trustedPublicKeys, poolId, deviceId, currentRevokedLeaseIds, cancellationToken);
 await service.ReleaseAsync(poolId, renewedCriteria.Id, deviceId, cancellationToken);
 ```
 
@@ -103,7 +104,7 @@ the pool as `--metadata FloatingLicensePool=<pool-id>`.
   format are incompatible and must be reissued.
 - The library accepts caller-owned `RSA` keys. Protect private keys in memory and at rest; never
   distribute them to clients or commit them to source control. The host can keep private keys in an
-  external KMS and pass the RSA handle to the library. `ValidateWithAnyPublicKey` supports rotation:
+  external KMS and pass the RSA handle to the library. `ValidateWithAnyPublicKeyAsync` supports rotation:
   retain trusted retiring public keys until leases they signed have expired.
 - The library assembly is public-signed to provide a stable strong-name identity. Public signing
   does not authenticate the publisher or protect the assembly; use NuGet package signing when
@@ -111,12 +112,13 @@ the pool as `--metadata FloatingLicensePool=<pool-id>`.
 - `LicenseOfflineLeaseRule` enforces a seven-day maximum lease by default. `LicenseRevocationRule`
   rejects IDs in a host-provided revocation snapshot; hosts must authenticate and refresh that
   snapshot when clients reconnect. Offline revocation cannot be immediate.
-- For an optional online clock check, fetch time from a trusted HTTPS endpoint with
-  `HttpDateTimeProvider.GetUtcNowAsync` and pass it to `LicenseSystemClockRule`. HTTP/network errors
-  propagate; callers decide whether to deny validation or fall back to local time. This can deter
-  casual clock changes, but is not a trusted clock against a user controlling the client.
-- `License.Load` parses XML with DTD processing disabled and a one-million-character limit by
-  default. Callers that parse XML themselves remain responsible for safe parsing and size limits.
+- For an optional online clock check, add `new HttpLicenseSystemClockRule(httpClient, endpoint)`
+  to the validation rules (or pass a pre-fetched timestamp to `LicenseSystemClockRule`). HTTP/network
+  errors are collected in `AggregateException` during validation; callers decide whether to deny
+  validation or fall back to local time. This can deter casual clock changes, but is not a trusted
+  clock against a user controlling the client.
+- `License.Load` and `License.LoadAsync` parse XML with DTD processing disabled and a one-million-character limit by
+  default, and `License.Save` / `License.SaveAsync` preserve XMLDSIG formatting. Callers that parse or write XML themselves remain responsible for safe parsing, size limits, and preserving formatting.
 - Signature validation detects modification of licensed data; it does not prevent a user from
   modifying a client application, bypassing validation or changing the system clock. Offline
   expiration is therefore a policy for an uncompromised verifier and clock, not a guarantee against

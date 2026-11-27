@@ -21,7 +21,7 @@ public class FloatingLicenseTests
         var validator = new FloatingLicenseLeaseValidator();
 
         var acquiredLease = await service.AcquireAsync(poolId, firstDeviceId);
-        var acquiredCriteria = validator.Validate(
+        var acquiredCriteria = await validator.ValidateAsync(
             acquiredLease, [publicKey], poolId, firstDeviceId, []);
         var duplicateAcquire = await service.AcquireAsync(poolId, firstDeviceId);
 
@@ -31,7 +31,7 @@ public class FloatingLicenseTests
             .ThrowsExactly<LicenseViolationException>();
 
         var renewedLease = await service.RenewAsync(poolId, acquiredCriteria.Id, firstDeviceId);
-        var renewedCriteria = validator.Validate(
+        var renewedCriteria = await validator.ValidateAsync(
             renewedLease, [publicKey], poolId, firstDeviceId, []);
 
         await Assert.That(renewedCriteria.Id).IsEqualTo(acquiredCriteria.Id);
@@ -42,7 +42,7 @@ public class FloatingLicenseTests
 
         await service.ReleaseAsync(poolId, renewedCriteria.Id, firstDeviceId);
         var secondLease = await service.AcquireAsync(poolId, secondDeviceId);
-        var secondCriteria = validator.Validate(
+        var secondCriteria = await validator.ValidateAsync(
             secondLease, [publicKey], poolId, secondDeviceId, []);
         await Assert.That(secondCriteria.Id).IsNotEqualTo(acquiredCriteria.Id);
 
@@ -77,26 +77,26 @@ public class FloatingLicenseTests
         var lease = CreateLease(
             retiringPrivateKey, leaseId, poolId, deviceId, issueDate, issueDate.AddDays(1));
 
-        var criteria = validator.Validate(
+        var criteria = await validator.ValidateAsync(
             lease, [currentPublicKey, retiringPublicKey], poolId, deviceId, []);
 
         await Assert.That(criteria.Id).IsEqualTo(leaseId);
-        await Assert.That(() => validator.Validate(
+        await Assert.That(async () => await validator.ValidateAsync(
                 lease, [currentPublicKey], poolId, deviceId, []))
             .ThrowsExactly<InvalidLicenseException>();
-        await Assert.That(() => validator.Validate(
+        await Assert.That(async () => await validator.ValidateAsync(
                 lease, [retiringPublicKey], "another-pool", deviceId, []))
             .ThrowsExactly<AggregateException>();
-        await Assert.That(() => validator.Validate(
+        await Assert.That(async () => await validator.ValidateAsync(
                 lease, [retiringPublicKey], poolId, "another-device", []))
             .ThrowsExactly<AggregateException>();
-        await Assert.That(() => validator.Validate(
+        await Assert.That(async () => await validator.ValidateAsync(
                 lease, [retiringPublicKey], poolId, deviceId, [leaseId]))
             .ThrowsExactly<AggregateException>();
 
         var overlongLease = CreateLease(
             retiringPrivateKey, Guid.NewGuid(), poolId, deviceId, issueDate, issueDate.AddDays(8));
-        await Assert.That(() => validator.Validate(
+        await Assert.That(async () => await validator.ValidateAsync(
                 overlongLease, [retiringPublicKey], poolId, deviceId, []))
             .ThrowsExactly<AggregateException>();
 
@@ -107,13 +107,13 @@ public class FloatingLicenseTests
             deviceId,
             issueDate.AddDays(-2),
             issueDate.AddDays(-1));
-        await Assert.That(() => validator.Validate(
+        await Assert.That(async () => await validator.ValidateAsync(
                 expiredLease, [retiringPublicKey], poolId, deviceId, []))
             .ThrowsExactly<AggregateException>();
 
         var emptyIdLease = CreateLease(
             retiringPrivateKey, Guid.Empty, poolId, deviceId, issueDate, issueDate.AddDays(1));
-        await Assert.That(() => validator.Validate(
+        await Assert.That(async () => await validator.ValidateAsync(
                 emptyIdLease, [retiringPublicKey], poolId, deviceId, []))
             .ThrowsExactly<AggregateException>();
     }

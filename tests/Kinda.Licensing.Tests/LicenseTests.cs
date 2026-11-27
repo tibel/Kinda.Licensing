@@ -47,15 +47,19 @@ public class LicenseTests
             MachineCodeGenerator.MetadataKey,
             MachineCodeGenerator.Generate(deviceId));
 
-        rule.Validate(criteria);
+        await rule.ValidateAsync(criteria);
 
         var mismatchedCriteria = new LicenseCriteria();
         mismatchedCriteria.MetaData.Add(
             MachineCodeGenerator.MetadataKey,
             MachineCodeGenerator.Generate("another-device"));
-        await Assert.That(() => rule.Validate(mismatchedCriteria))
+        await Assert.That(async () => await rule.ValidateAsync(mismatchedCriteria))
             .ThrowsExactly<LicenseViolationException>();
-        await Assert.That(() => rule.Validate(new LicenseCriteria()))
+        await Assert.That(async () => await rule.ValidateAsync(new LicenseCriteria()))
+            .ThrowsExactly<LicenseViolationException>();
+
+        var missingMetadataCriteria = new LicenseCriteria { MetaData = null! };
+        await Assert.That(async () => await rule.ValidateAsync(missingMetadataCriteria))
             .ThrowsExactly<LicenseViolationException>();
     }
 
@@ -104,7 +108,7 @@ public class LicenseTests
         stream.Position = 0;
 
         var loadedLicense = License.Load(stream);
-        var criteria = new LicenseValidator().Validate(loadedLicense, publicKey, []);
+        var criteria = await new LicenseValidator().ValidateAsync(loadedLicense, publicKey, []);
 
         await Assert.That(criteria.Id).IsEqualTo(
             new LicenseCriteriaSerializer().Deserialize(license.Document).Id);
@@ -113,14 +117,15 @@ public class LicenseTests
     [Test]
     public async Task OfflineLeaseRuleEnforcesSevenDayLifetime()
     {
-        var now = DateTimeOffset.UtcNow;
+        var now = new DateTimeOffset(2026, 11, 27, 12, 0, 0, TimeSpan.Zero);
+        var timeProvider = new FixedTimeProvider(now);
         var criteria = new LicenseCriteria
         {
             IssueDate = now.AddDays(-1),
             ExpirationDate = now.AddDays(6)
         };
 
-        new LicenseOfflineLeaseRule().Validate(criteria);
+        await new LicenseOfflineLeaseRule(timeProvider).ValidateAsync(criteria);
         await Assert.That(criteria.ExpirationDate - criteria.IssueDate).IsEqualTo(TimeSpan.FromDays(7));
     }
 
@@ -145,7 +150,7 @@ public class LicenseTests
             _ => throw new ArgumentOutOfRangeException(nameof(invalidLease))
         };
 
-        await Assert.That(() => new LicenseOfflineLeaseRule().Validate(criteria))
+        await Assert.That(async () => await new LicenseOfflineLeaseRule().ValidateAsync(criteria))
             .ThrowsExactly<LicenseViolationException>();
     }
 
@@ -157,43 +162,56 @@ public class LicenseTests
         var rule = new LicenseRevocationRule(snapshot);
         snapshot.Clear();
 
-        await Assert.That(() => rule.Validate(new LicenseCriteria { Id = revokedId }))
+        await Assert.That(async () => await rule.ValidateAsync(new LicenseCriteria { Id = revokedId }))
             .ThrowsExactly<LicenseViolationException>();
     }
 
     [Test]
-    public async Task HttpDateTimeProviderReadsHttpsDateHeader()
+    public async Task HttpLicenseSystemClockRuleReadsHttpsDateHeaderAndRejectsDrift()
     {
-        var expected = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
-        using var httpClient = new HttpClient(new DateHeaderHandler(expected));
+        var criteria = new LicenseCriteria();
+        var serverTime = new DateTimeOffset(2026, 11, 27, 12, 0, 0, TimeSpan.Zero);
+        using var client = new HttpClient(new DateHeaderHandler(serverTime));
 
-        var actual = await HttpDateTimeProvider.GetUtcNowAsync(
-            httpClient, new Uri("https://time.example"));
+        var withinSkewRule = new HttpLicenseSystemClockRule(
+            client,
+            new Uri("https://time.example"),
+            TimeSpan.FromMinutes(5),
+            new FixedTimeProvider(serverTime.AddMinutes(5)));
+        await withinSkewRule.ValidateAsync(criteria);
 
-        await Assert.That(actual).IsEqualTo(expected);
+        var driftedRule = new HttpLicenseSystemClockRule(
+            client,
+            new Uri("https://time.example"),
+            TimeSpan.FromMinutes(5),
+            new FixedTimeProvider(serverTime.AddMinutes(5).AddSeconds(1)));
+
+        await Assert.That(async () => await driftedRule.ValidateAsync(criteria))
+            .ThrowsExactly<LicenseViolationException>();
     }
 
     [Test]
-    public async Task HttpDateTimeProviderRejectsMissingDateAndCrossAuthorityRedirects()
+    public async Task HttpLicenseSystemClockRuleRejectsMissingDateAndCrossAuthorityRedirects()
     {
+        var criteria = new LicenseCriteria();
         using var missingDateClient = new HttpClient(new DateHeaderHandler(null));
-        await Assert.That(async () => await HttpDateTimeProvider.GetUtcNowAsync(
-            missingDateClient, new Uri("https://time.example")))
+        var missingDateRule = new HttpLicenseSystemClockRule(missingDateClient, new Uri("https://time.example"));
+        await Assert.That(async () => await missingDateRule.ValidateAsync(criteria))
             .ThrowsExactly<InvalidOperationException>();
 
         using var redirectClient = new HttpClient(new DateHeaderHandler(
             DateTimeOffset.UtcNow, new Uri("https://other.example")));
-        await Assert.That(async () => await HttpDateTimeProvider.GetUtcNowAsync(
-            redirectClient, new Uri("https://time.example")))
+        var redirectRule = new HttpLicenseSystemClockRule(redirectClient, new Uri("https://time.example"));
+        await Assert.That(async () => await redirectRule.ValidateAsync(criteria))
             .ThrowsExactly<InvalidOperationException>();
     }
 
     [Test]
-    public async Task HttpDateTimeProviderRequiresHttps()
+    public async Task HttpLicenseSystemClockRuleRequiresHttps()
     {
         using var httpClient = new HttpClient(new DateHeaderHandler(DateTimeOffset.UtcNow));
 
-        await Assert.That(async () => await HttpDateTimeProvider.GetUtcNowAsync(
+        await Assert.That(() => new HttpLicenseSystemClockRule(
             httpClient, new Uri("http://time.example")))
             .ThrowsExactly<ArgumentException>();
     }
@@ -201,12 +219,31 @@ public class LicenseTests
     [Test]
     public async Task SystemClockRuleAcceptsTrustedTimeAndRejectsLargeClockDrift()
     {
+        var trustedNow = new DateTimeOffset(2026, 11, 27, 12, 0, 0, TimeSpan.Zero);
         var criteria = new LicenseCriteria();
-        new LicenseSystemClockRule(DateTimeOffset.UtcNow).Validate(criteria);
+        await new LicenseSystemClockRule(
+            trustedNow,
+            TimeSpan.FromMinutes(5),
+            new FixedTimeProvider(trustedNow)).ValidateAsync(criteria);
 
-        await Assert.That(() => new LicenseSystemClockRule(
-                DateTimeOffset.UtcNow.AddMinutes(-10)).Validate(criteria))
+        await Assert.That(async () => await new LicenseSystemClockRule(
+                trustedNow.AddMinutes(-10),
+                TimeSpan.FromMinutes(5),
+                new FixedTimeProvider(trustedNow)).ValidateAsync(criteria))
             .ThrowsExactly<LicenseViolationException>();
+    }
+
+    [Test]
+    public async Task SimpleExpirationRuleUsesTimeProvider()
+    {
+        var now = new DateTimeOffset(2026, 11, 27, 12, 0, 0, TimeSpan.Zero);
+        var criteria = new LicenseCriteria { ExpirationDate = now };
+
+        await new SimpleLicenseHasNotExpiredRule(new FixedTimeProvider(now)).ValidateAsync(criteria);
+
+        await Assert.That(async () => await new SimpleLicenseHasNotExpiredRule(
+                new FixedTimeProvider(now.AddTicks(1))).ValidateAsync(criteria))
+            .ThrowsExactly<LicenseExpiredException>();
     }
 
     [Test]
@@ -218,7 +255,7 @@ public class LicenseTests
         var license = new LicenseGenerator().Generate(privateKey, expected);
 
         var metadataRule = new MetadataRule();
-        var actual = new LicenseValidator().Validate(
+        var actual = await new LicenseValidator().ValidateAsync(
             license, publicKey, [new SimpleLicenseHasNotExpiredRule(), metadataRule]);
 
         await Assert.That(actual.Id).IsEqualTo(expected.Id);
@@ -237,7 +274,7 @@ public class LicenseTests
         var criteria = CreateCriteria(DateTimeOffset.UtcNow.AddDays(1));
         var license = new LicenseGenerator().Generate(retiringPrivateKey, criteria);
 
-        var actual = new LicenseValidator().ValidateWithAnyPublicKey(
+        var actual = await new LicenseValidator().ValidateWithAnyPublicKeyAsync(
             license, [currentPublicKey, retiringPublicKey], []);
 
         await Assert.That(actual.Id).IsEqualTo(criteria.Id);
@@ -252,7 +289,7 @@ public class LicenseTests
             signingKey,
             CreateCriteria(DateTimeOffset.UtcNow.AddDays(1)));
 
-        await Assert.That(() => new LicenseValidator().ValidateWithAnyPublicKey(
+        await Assert.That(async () => await new LicenseValidator().ValidateWithAnyPublicKeyAsync(
             license, [unrelatedKey], [])).ThrowsExactly<InvalidLicenseException>();
     }
 
@@ -300,7 +337,7 @@ public class LicenseTests
         using var publicKey = CreatePublicKey(key);
         var license = new LicenseGenerator().Generate(key, CreateCriteria(DateTimeOffset.UtcNow.AddDays(-1)));
 
-        var exception = await Assert.That(() => new LicenseValidator().Validate(
+        var exception = await Assert.That(async () => await new LicenseValidator().ValidateAsync(
             license, publicKey, [new SimpleLicenseHasNotExpiredRule()]))
             .ThrowsExactly<AggregateException>();
 
@@ -354,7 +391,7 @@ public class LicenseTests
         }
         var before = license.Document.ToString(SaveOptions.DisableFormatting);
 
-        await Assert.That(() => new LicenseValidator().Validate(
+        await Assert.That(async () => await new LicenseValidator().ValidateAsync(
             license, publicKey, [])).ThrowsExactly<InvalidLicenseException>();
         await Assert.That(license.Document.ToString(SaveOptions.DisableFormatting)).IsEqualTo(before);
     }
@@ -374,6 +411,194 @@ public class LicenseTests
 
         await Assert.That(() => new DocumentSigning().Sign(new XDocument(), key))
             .ThrowsExactly<InvalidOperationException>();
+    }
+
+    [Test]
+    public async Task LicenseLoadAsyncPreservesStreamOwnershipAndEnforcesSizeLimit()
+    {
+        using var stream = new MemoryStream(Encoding.UTF8.GetBytes("<License/>"));
+
+        var license = await License.LoadAsync(stream, 32);
+
+        await Assert.That(license.Document.Root!.Name.LocalName).IsEqualTo("License");
+        await Assert.That(stream.CanRead).IsTrue();
+
+        using var oversizedStream = new MemoryStream(Encoding.UTF8.GetBytes("<License/>"));
+        await Assert.That(async () => await License.LoadAsync(oversizedStream, 5))
+            .ThrowsExactly<XmlException>();
+    }
+
+    [Test]
+    public async Task LicenseLoadAsyncRejectsDtd()
+    {
+        const string xml = "<!DOCTYPE License [<!ENTITY x \"value\">]><License>&x;</License>";
+        using var stream = new MemoryStream(Encoding.UTF8.GetBytes(xml));
+
+        await Assert.That(async () => await License.LoadAsync(stream))
+            .ThrowsExactly<XmlException>();
+    }
+
+    [Test]
+    public async Task LicenseSaveAndLoadStreamRoundTripsSignedXml()
+    {
+        using var privateKey = RSA.Create();
+        using var publicKey = CreatePublicKey(privateKey);
+        var license = new LicenseGenerator().Generate(
+            privateKey,
+            CreateCriteria(DateTimeOffset.UtcNow.AddDays(1)));
+
+        using var syncStream = new MemoryStream();
+        license.Save(syncStream);
+        await Assert.That(syncStream.CanWrite).IsTrue();
+        syncStream.Position = 0;
+
+        var syncLoaded = License.Load(syncStream);
+        await new LicenseValidator().ValidateAsync(syncLoaded, publicKey, []);
+
+        using var asyncStream = new MemoryStream();
+        await license.SaveAsync(asyncStream);
+        await Assert.That(asyncStream.CanWrite).IsTrue();
+        asyncStream.Position = 0;
+
+        var asyncLoaded = await License.LoadAsync(asyncStream);
+        var criteria = await new LicenseValidator().ValidateAsync(asyncLoaded, publicKey, []);
+
+        await Assert.That(criteria.Id).IsEqualTo(
+            new LicenseCriteriaSerializer().Deserialize(license.Document).Id);
+    }
+
+    [Test]
+    public async Task LicenseSaveAndLoadFileRoundTripsSignedXml()
+    {
+        using var privateKey = RSA.Create();
+        using var publicKey = CreatePublicKey(privateKey);
+        var license = new LicenseGenerator().Generate(
+            privateKey,
+            CreateCriteria(DateTimeOffset.UtcNow.AddDays(1)));
+        var expectedId = new LicenseCriteriaSerializer().Deserialize(license.Document).Id;
+
+        var tempDir = Path.Combine(Path.GetTempPath(), $"kinda-licensing-tests-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var syncPath = Path.Combine(tempDir, "sync-license.xml");
+            license.Save(syncPath);
+            var syncLoaded = License.Load(syncPath);
+            var syncCriteria = await new LicenseValidator().ValidateAsync(syncLoaded, publicKey, []);
+            await Assert.That(syncCriteria.Id).IsEqualTo(expectedId);
+
+            var asyncPath = Path.Combine(tempDir, "async-license.xml");
+            await license.SaveAsync(asyncPath);
+            var asyncLoaded = await License.LoadAsync(asyncPath);
+            var asyncCriteria = await new LicenseValidator().ValidateAsync(asyncLoaded, publicKey, []);
+            await Assert.That(asyncCriteria.Id).IsEqualTo(expectedId);
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Test]
+    public async Task ValidateAsyncRunsSyncAndAsyncRules()
+    {
+        using var privateKey = RSA.Create();
+        using var publicKey = CreatePublicKey(privateKey);
+        var expected = CreateCriteria(DateTimeOffset.UtcNow.AddDays(1));
+        var license = new LicenseGenerator().Generate(privateKey, expected);
+
+        var syncRule = new MetadataRule();
+        var asyncRule = new AsyncMetadataRule();
+        var actual = await new LicenseValidator().ValidateAsync(
+            license,
+            publicKey,
+            [new SimpleLicenseHasNotExpiredRule(), syncRule, asyncRule]);
+
+        await Assert.That(actual.Id).IsEqualTo(expected.Id);
+        await Assert.That(syncRule.WasCalled).IsTrue();
+        await Assert.That(asyncRule.WasCalled).IsTrue();
+    }
+
+    [Test]
+    public async Task ValidateAsyncAggregatesRuleFailures()
+    {
+        using var privateKey = RSA.Create();
+        using var publicKey = CreatePublicKey(privateKey);
+        var license = new LicenseGenerator().Generate(
+            privateKey,
+            CreateCriteria(DateTimeOffset.UtcNow.AddDays(-1)));
+
+        var exception = await Assert.That(async () => await new LicenseValidator().ValidateAsync(
+            license,
+            publicKey,
+            [new SimpleLicenseHasNotExpiredRule(), new AsyncFailingRule()]))
+            .ThrowsExactly<AggregateException>();
+
+        await Assert.That(exception!.InnerExceptions.Count).IsEqualTo(2);
+        await Assert.That(exception.InnerExceptions[0] is LicenseExpiredException).IsTrue();
+        await Assert.That(exception.InnerExceptions[1] is LicenseViolationException).IsTrue();
+    }
+
+    [Test]
+    public async Task ValidateWithAnyPublicKeyAsyncSupportsKeyRotationAndRejectsUnknownKeys()
+    {
+        using var retiringPrivateKey = RSA.Create();
+        using var retiringPublicKey = CreatePublicKey(retiringPrivateKey);
+        using var currentPublicKey = RSA.Create();
+        using var unrelatedKey = RSA.Create();
+        var criteria = CreateCriteria(DateTimeOffset.UtcNow.AddDays(1));
+        var license = new LicenseGenerator().Generate(retiringPrivateKey, criteria);
+
+        var asyncRule = new AsyncMetadataRule();
+        var actual = await new LicenseValidator().ValidateWithAnyPublicKeyAsync(
+            license,
+            [currentPublicKey, retiringPublicKey],
+            [asyncRule]);
+
+        await Assert.That(actual.Id).IsEqualTo(criteria.Id);
+        await Assert.That(asyncRule.WasCalled).IsTrue();
+
+        await Assert.That(async () => await new LicenseValidator().ValidateWithAnyPublicKeyAsync(
+            license,
+            [unrelatedKey],
+            [new AsyncMetadataRule()]))
+            .ThrowsExactly<InvalidLicenseException>();
+    }
+
+    [Test]
+    public async Task ValidateAsyncPropagatesCancellation()
+    {
+        using var privateKey = RSA.Create();
+        using var publicKey = CreatePublicKey(privateKey);
+        var license = new LicenseGenerator().Generate(
+            privateKey,
+            CreateCriteria(DateTimeOffset.UtcNow.AddDays(1)));
+
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+
+        await Assert.That(async () => await new LicenseValidator().ValidateAsync(
+            license,
+            publicKey,
+            [new AsyncMetadataRule()],
+            cts.Token))
+            .Throws<OperationCanceledException>();
+
+        using var inRuleCts = new CancellationTokenSource();
+        await Assert.That(async () => await new LicenseValidator().ValidateAsync(
+            license,
+            publicKey,
+            [new AsyncCancelingRule(inRuleCts)],
+            inRuleCts.Token))
+            .Throws<OperationCanceledException>();
+
+        using var nonThrowingCts = new CancellationTokenSource();
+        await Assert.That(async () => await new LicenseValidator().ValidateAsync(
+            license,
+            publicKey,
+            [new AsyncNonThrowingCancelRule(nonThrowingCts)],
+            nonThrowingCts.Token))
+            .Throws<OperationCanceledException>();
     }
 
     private static LicenseCriteria CreateCriteria(DateTimeOffset expiration) => new()
@@ -429,11 +654,67 @@ public class LicenseTests
     {
         public bool WasCalled { get; private set; }
 
-        public void Validate(LicenseCriteria licenseCriteria)
+        public ValueTask ValidateAsync(LicenseCriteria licenseCriteria, CancellationToken cancellationToken = default)
         {
             WasCalled = true;
             if (licenseCriteria.MetaData["LicensedCores"] != "2")
                 throw new LicenseViolationException("Invalid licensed core count.");
+            return ValueTask.CompletedTask;
         }
+    }
+
+    private sealed class AsyncMetadataRule : ILicenseValidationRule
+    {
+        public bool WasCalled { get; private set; }
+
+        public async ValueTask ValidateAsync(
+            LicenseCriteria licenseCriteria,
+            CancellationToken cancellationToken = default)
+        {
+            await Task.Yield();
+            cancellationToken.ThrowIfCancellationRequested();
+            WasCalled = true;
+            if (licenseCriteria.MetaData["LicensedCores"] != "2")
+                throw new LicenseViolationException("Invalid licensed core count.");
+        }
+    }
+
+    private sealed class AsyncFailingRule : ILicenseValidationRule
+    {
+        public async ValueTask ValidateAsync(
+            LicenseCriteria licenseCriteria,
+            CancellationToken cancellationToken = default)
+        {
+            await Task.Yield();
+            throw new LicenseViolationException("Async validation failed.");
+        }
+    }
+
+    private sealed class AsyncCancelingRule(CancellationTokenSource cts) : ILicenseValidationRule
+    {
+        public async ValueTask ValidateAsync(
+            LicenseCriteria licenseCriteria,
+            CancellationToken cancellationToken = default)
+        {
+            await Task.Yield();
+            cts.Cancel();
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+    }
+
+    private sealed class AsyncNonThrowingCancelRule(CancellationTokenSource cts) : ILicenseValidationRule
+    {
+        public ValueTask ValidateAsync(
+            LicenseCriteria licenseCriteria,
+            CancellationToken cancellationToken = default)
+        {
+            cts.Cancel();
+            return ValueTask.CompletedTask;
+        }
+    }
+
+    private sealed class FixedTimeProvider(DateTimeOffset utcNow) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => utcNow;
     }
 }

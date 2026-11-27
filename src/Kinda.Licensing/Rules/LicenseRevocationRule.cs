@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace Kinda.Licensing;
 
@@ -19,12 +21,18 @@ public sealed class LicenseRevocationRule : ILicenseValidationRule
 
     /// <summary>Rejects a license if its identifier is in the revocation snapshot.</summary>
     /// <param name="licenseCriteria">The criteria to validate.</param>
+    /// <param name="cancellationToken">A token that can cancel the validation.</param>
+    /// <returns>A task that represents the asynchronous validation operation.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="licenseCriteria"/> is <see langword="null"/>.</exception>
     /// <exception cref="LicenseViolationException">The license has been revoked.</exception>
-    public void Validate(LicenseCriteria licenseCriteria)
+    public ValueTask ValidateAsync(LicenseCriteria licenseCriteria, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(licenseCriteria);
+        cancellationToken.ThrowIfCancellationRequested();
+
         if (_revokedLicenseIds.Contains(licenseCriteria.Id))
             throw new LicenseViolationException("License has been revoked.");
+
+        return ValueTask.CompletedTask;
     }
 }

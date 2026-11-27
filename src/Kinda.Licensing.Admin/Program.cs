@@ -6,6 +6,8 @@ using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Xml;
 using System.Xml.Linq;
 using Kinda.Licensing;
@@ -14,9 +16,9 @@ namespace Kinda.Licensing.Admin;
 
 internal static class Program
 {
-    public static int Main(string[] args)
+    public static Task<int> Main(string[] args)
     {
-        return BuildRootCommand().Parse(args).Invoke();
+        return BuildRootCommand().Parse(args).InvokeAsync();
     }
 
     private static RootCommand BuildRootCommand()
@@ -65,14 +67,15 @@ internal static class Program
             publicKeyOutputOption,
             deviceIdOption
         };
-        issueCommand.SetAction(parseResult => Execute(() => Issue(
+        issueCommand.SetAction((parseResult, cancellationToken) => ExecuteAsync(() => IssueAsync(
             RequiredValue(parseResult, privateKeyOption),
             RequiredValue(parseResult, outputOption),
             RequiredValue(parseResult, typeOption),
             RequiredValue(parseResult, expiresOption),
             parseResult.GetValue(publicKeyOutputOption),
             parseResult.GetValue(deviceIdOption),
-            parseResult.GetValue(metadataOption) ?? [])));
+            parseResult.GetValue(metadataOption) ?? [],
+            cancellationToken)));
 
         var licenseOption = new Option<string>("--license")
         {
@@ -94,10 +97,11 @@ internal static class Program
             publicKeyOption,
             inspectDeviceIdOption
         };
-        inspectCommand.SetAction(parseResult => Execute(() => Inspect(
+        inspectCommand.SetAction((parseResult, cancellationToken) => ExecuteAsync(() => InspectAsync(
             RequiredValue(parseResult, licenseOption),
             RequiredValue(parseResult, publicKeyOption),
-            parseResult.GetValue(inspectDeviceIdOption))));
+            parseResult.GetValue(inspectDeviceIdOption),
+            cancellationToken)));
 
         var rootCommand = new RootCommand("Issue and inspect signed Kinda.Licensing licenses.")
         {
@@ -107,11 +111,11 @@ internal static class Program
         return rootCommand;
     }
 
-    private static int Execute(Func<int> action)
+    private static async Task<int> ExecuteAsync(Func<Task<int>> action)
     {
         try
         {
-            return action();
+            return await action();
         }
         catch (AggregateException exception)
         {
@@ -139,14 +143,15 @@ internal static class Program
     private static string RequiredValue(ParseResult parseResult, Option<string> option) =>
         parseResult.GetValue(option) ?? throw new InvalidOperationException($"Required option is missing: {option.Name}");
 
-    private static int Issue(
+    private static async Task<int> IssueAsync(
         string privateKeyInput,
         string outputInput,
         string type,
         string expirationText,
         string? publicKeyOutput,
         string? deviceId,
-        IReadOnlyList<string> metadataValues)
+        IReadOnlyList<string> metadataValues,
+        CancellationToken cancellationToken)
     {
         var privateKeyPath = Path.GetFullPath(privateKeyInput);
         var outputPath = Path.GetFullPath(outputInput);
@@ -176,38 +181,41 @@ internal static class Program
             Type = type,
             MetaData = metadata
         };
-        new LicenseOfflineLeaseRule().Validate(criteria);
+        await new LicenseOfflineLeaseRule().ValidateAsync(criteria, cancellationToken);
 
         using var privateKey = RSA.Create();
-        privateKey.ImportFromPem(File.ReadAllText(privateKeyPath));
+        privateKey.ImportFromPem(await File.ReadAllTextAsync(privateKeyPath, cancellationToken));
         var license = new LicenseGenerator().Generate(privateKey, criteria);
-        new LicenseValidator().Validate(license, privateKey, [new LicenseOfflineLeaseRule()]);
+        await new LicenseValidator().ValidateAsync(license, privateKey, [new LicenseOfflineLeaseRule()], cancellationToken);
 
         if (publicKeyOutput is not null)
             WriteNewTextFile(publicKeyOutput, privateKey.ExportSubjectPublicKeyInfoPem());
 
-        using (var stream = new FileStream(outputPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-            license.Document.Save(stream, SaveOptions.DisableFormatting);
+        using (var stream = new FileStream(outputPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, bufferSize: 4096, useAsync: true))
+            await license.SaveAsync(stream, cancellationToken);
 
         Console.WriteLine($"Issued license {criteria.Id:D} to {outputPath}");
         return 0;
     }
 
-    private static int Inspect(string licenseInput, string publicKeyInput, string? deviceId)
+    private static async Task<int> InspectAsync(
+        string licenseInput,
+        string publicKeyInput,
+        string? deviceId,
+        CancellationToken cancellationToken)
     {
         var licensePath = Path.GetFullPath(licenseInput);
         var publicKeyPath = Path.GetFullPath(publicKeyInput);
 
-        using var stream = File.OpenRead(licensePath);
-        var license = License.Load(stream);
+        var license = await License.LoadAsync(licensePath, cancellationToken);
         using var publicKey = RSA.Create();
-        publicKey.ImportFromPem(File.ReadAllText(publicKeyPath));
+        publicKey.ImportFromPem(await File.ReadAllTextAsync(publicKeyPath, cancellationToken));
 
         var validationRules = new List<ILicenseValidationRule> { new LicenseOfflineLeaseRule() };
         if (deviceId is not null)
             validationRules.Add(new LicenseMachineCodeRule(deviceId));
 
-        var criteria = new LicenseValidator().Validate(license, publicKey, validationRules);
+        var criteria = await new LicenseValidator().ValidateAsync(license, publicKey, validationRules, cancellationToken);
 
         Console.WriteLine($"Signature: valid");
         Console.WriteLine($"Id: {criteria.Id:D}");
