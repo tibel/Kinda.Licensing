@@ -4,6 +4,10 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    allow:
+      - dependency-type: all
+        update-types:
+          - "version-update:semver-minor"
   - package-ecosystem: github-actions
     directory: /
     schedule:
